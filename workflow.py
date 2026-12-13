@@ -20,11 +20,23 @@ from groq import Groq
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-DEFAULT_MODELS = [
-    "llama-3.3-70b-versatile",   # main model
-    "openai/gpt-oss-120b",       # fallback 1
-    "llama-3.1-8b-instant",      # fallback 2 (fast, cheap)
+# Best -> weakest. The app tries them in this order and skips any that are
+# not available on the user's Groq account.
+PREFERRED_MODELS = [
+    "openai/gpt-oss-120b",
+    "moonshotai/kimi-k2-instruct-0905",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "openai/gpt-oss-20b",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.1-8b-instant",
 ]
+DEFAULT_MODELS = PREFERRED_MODELS  # kept for backward compatibility
+
+# Groq models that are not text-chat models (speech, safety guards, tools)
+NON_CHAT_WORDS = ("whisper", "tts", "playai", "orpheus", "guard", "compound",
+                  "distil", "safeguard")
 MAX_RETRIES = 3            # retries per model
 MAX_REFINE_ROUNDS = 2      # review -> refine loops
 QUALITY_THRESHOLD = 8      # review score (out of 10) needed to stop refining
@@ -60,6 +72,7 @@ class WorkflowContext:
     final_pack: dict = field(default_factory=dict)
 
     # ---- run info ----
+    models_used: list = field(default_factory=list)    # filled in automatically
     stage_status: dict = field(default_factory=dict)   # stage -> ok / warning / failed
     timings: dict = field(default_factory=dict)        # stage -> seconds
     logs: list = field(default_factory=list)
@@ -80,6 +93,7 @@ class WorkflowContext:
             "plan": self.plan, "content": self.content,
             "assessment": self.assessment, "review": self.review,
             "review_history": self.review_history, "final_pack": self.final_pack,
+            "models_used": self.models_used,
             "stage_status": self.stage_status, "timings": self.timings,
             "logs": self.logs, "warnings": self.warnings,
         }
@@ -88,12 +102,43 @@ class WorkflowContext:
 # ---------------------------------------------------------------------------
 # LLM client with retries, JSON repair and model fallback
 # ---------------------------------------------------------------------------
+def _is_unavailable_error(e: Exception) -> bool:
+    """True when the model itself cannot be used (removed, not found, no access)."""
+    s = str(e).lower()
+    code = getattr(e, "status_code", None)
+    return code in (400, 403, 404) and "model" in s or any(w in s for w in (
+        "model_not_found", "does not exist", "decommissioned", "not found",
+        "model_decommissioned", "not supported", "no access"))
+
+
+def _is_rate_limit(e: Exception) -> bool:
+    return getattr(e, "status_code", None) == 429 or "rate limit" in str(e).lower()
+
+
 class LLMClient:
     def __init__(self, api_key: str, models: Optional[list] = None):
         if not api_key:
             raise WorkflowError("Groq API key is missing.")
         self.client = Groq(api_key=api_key)
-        self.models = models or DEFAULT_MODELS
+        self.models = models or self.discover_models()
+        self.dead = set()          # models that failed for good in this run
+        self.used = []             # models that actually answered (for the log)
+
+    def discover_models(self) -> list:
+        """
+        Ask Groq which models this key can use, then order them:
+        preferred models first (best -> weakest), then any other chat models.
+        If the list call fails, fall back to the built-in preference list.
+        """
+        try:
+            available = {m.id for m in self.client.models.list().data
+                         if getattr(m, "active", True)}
+        except Exception:
+            return list(PREFERRED_MODELS)
+        ordered = [m for m in PREFERRED_MODELS if m in available]
+        extras = sorted(m for m in available if m not in ordered
+                        and not any(w in m.lower() for w in NON_CHAT_WORDS))
+        return ordered + extras or list(PREFERRED_MODELS)
 
     @staticmethod
     def _parse_json(text: str) -> dict:
@@ -117,6 +162,8 @@ class LLMClient:
         """
         last_error = "unknown error"
         for model in self.models:
+            if model in self.dead:
+                continue  # already failed earlier in this run -> skip
             messages = [
                 {"role": "system", "content": system + "\nRespond with valid JSON only."},
                 {"role": "user", "content": user},
@@ -130,6 +177,9 @@ class LLMClient:
                     data = self._parse_json(resp.choices[0].message.content)
                     problems = validator(data)
                     if not problems:
+                        if model not in self.used:
+                            self.used.append(model)
+                        ctx.models_used = list(self.used)
                         return data
                     # ask the model to fix its own output (self-correction)
                     last_error = "schema problems: " + "; ".join(problems[:5])
@@ -144,12 +194,14 @@ class LLMClient:
                     ctx.log(f"   {model} attempt {attempt}: {last_error}")
                 except Exception as e:  # API errors, rate limits, timeouts
                     last_error = f"{type(e).__name__}: {e}"
-                    ctx.log(f"   {model} attempt {attempt}: {last_error}")
-                    if "model" in str(e).lower() and ("not found" in str(e).lower()
-                                                     or "decommissioned" in str(e).lower()):
-                        break  # model unavailable -> go straight to fallback
+                    ctx.log(f"   {model} attempt {attempt}: {last_error[:200]}")
+                    if _is_unavailable_error(e):
+                        self.dead.add(model)   # never try this model again this run
+                        break                  # go straight to the next model
+                    if _is_rate_limit(e) and attempt >= 2:
+                        break                  # don't wait long; next model has its own limit
                 time.sleep(min(2 ** attempt, 8))  # backoff
-            ctx.log(f"   switching from {model} to next fallback model")
+            ctx.log(f"   switching from {model} to next model")
         raise WorkflowError(f"All models failed. Last error: {last_error}")
 
 
@@ -333,6 +385,7 @@ def run_workflow(ctx: WorkflowContext, api_key: str, models: Optional[list] = No
     """
     notify = on_update or (lambda *a: None)
     llm = LLMClient(api_key, models)
+    ctx.log(f"Model order: {', '.join(llm.models)}")
 
     def run_stage(name, fn, critical=True, *args):
         notify(name, "running", "")
