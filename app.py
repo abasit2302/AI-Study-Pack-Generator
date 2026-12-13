@@ -11,7 +11,7 @@ import os
 import streamlit as st
 from pypdf import PdfReader
 
-from workflow import (DEFAULT_MODELS, STAGES, WorkflowContext, WorkflowError,
+from workflow import (STAGES, WorkflowContext, WorkflowError,
                       pack_to_markdown, run_workflow)
 
 st.set_page_config(page_title="AI Study Pack Generator", page_icon="📚",
@@ -61,10 +61,12 @@ with st.sidebar:
     n_mcq = st.slider("MCQs", 4, 20, 8)
     n_short = st.slider("Short questions", 2, 10, 4)
 
-    st.header("⚙️ Model")
-    main_model = st.selectbox("Main Groq model", DEFAULT_MODELS)
-    api_key_in = st.text_input("Groq API key (optional if set in Secrets)",
-                               type="password")
+    # The model is chosen automatically in the background (see workflow.py).
+    # The key box only appears if no GROQ_API_KEY is saved in Secrets.
+    api_key_in = ""
+    if not get_api_key(""):
+        st.header("🔑 API Key")
+        api_key_in = st.text_input("Groq API key", type="password")
 
 # ---------------------------------------------------------------------------
 # Main area — inputs
@@ -101,8 +103,7 @@ if st.button("✨ Generate Study Pack", type="primary", use_container_width=True
         st.error("No Groq API key found. Add it in the sidebar or in Secrets.")
         st.stop()
 
-    models = [main_model] + [m for m in DEFAULT_MODELS if m != main_model]
-    ctx = WorkflowContext(topic=topic.strip(), notes=notes.strip(), level=level,
+    ctx =WorkflowContext(topic=topic.strip(), notes=notes.strip(), level=level,
                           goal=goal, weak_areas=weak_areas, days=days,
                           n_flashcards=n_flash, n_mcqs=n_mcq, n_short=n_short)
 
@@ -131,7 +132,7 @@ if st.button("✨ Generate Study Pack", type="primary", use_container_width=True
 
     try:
         with st.spinner("Running AI workflow..."):
-            run_workflow(ctx, api_key, models, on_update)
+            run_workflow(ctx, api_key, on_update=on_update)
         bar.progress(1.0)
         st.session_state["ctx"] = ctx
         st.session_state.pop("quiz_answers", None)
